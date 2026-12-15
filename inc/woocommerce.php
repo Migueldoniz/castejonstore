@@ -174,7 +174,7 @@ function castejon_get_installment_text($price, $max_installments = 12) {
         $installment_value = $price / $max_installments;
     }
 
-    return sprintf('ou %dx de %s sem juros', $max_installments, wc_price($installment_value));
+    return sprintf('ou %dx de %s', $max_installments, wc_price($installment_value));
 }
 
 // Garante que as variações (tamanhos de decants/frascos) fiquem em ordem crescente de preço
@@ -532,31 +532,132 @@ function castejon_pair_map() {
     return $map;
 }
 
-/** Devolve o produto par (decant <-> frasco) ou null */
+/** Mapa manual: Vendas cruzadas (Cross-sells) do WooCommerce, nos dois sentidos.
+ *  product_id => pair_id. Tem prioridade sobre o pareamento automático por nome. */
+function castejon_manual_pair_map() {
+    $map = get_transient('castejon_manual_pair_map');
+    if (is_array($map)) return $map;
+    $map = array();
+    $ids = get_posts(array(
+        'post_type'      => 'product',
+        'posts_per_page' => -1,
+        'post_status'    => 'publish',
+        'fields'         => 'ids',
+        'no_found_rows'  => true,
+        'meta_query'     => array(array('key' => '_crosssell_ids', 'compare' => 'EXISTS')),
+    ));
+    foreach ($ids as $id) {
+        $p = wc_get_product($id);
+        if (!$p || !$p->is_visible()) continue;
+        $cross = array_filter(array_map('intval', (array) $p->get_cross_sell_ids()));
+        foreach ($cross as $cid) {
+            if ($cid === $id) continue;
+            $cp = wc_get_product($cid);
+            if (!$cp || !$cp->is_visible()) continue;
+            if (empty($map[$id]))  $map[$id]  = $cid; // direto
+            if (empty($map[$cid])) $map[$cid] = $id;  // reverso (o par manual vale dos dois lados)
+        }
+    }
+    set_transient('castejon_manual_pair_map', $map, 12 * HOUR_IN_SECONDS);
+    return $map;
+}
+
+/** Devolve o produto par (decant <-> frasco) ou null
+ *  Prioridade: 1) Vendas cruzadas (manual) -> 2) pareamento por nome -> 3) fallback por slug */
 function castejon_get_pair_product($product) {
     if (empty($product)) return null;
     $id = $product->get_id();
-    $map = castejon_pair_map();
-    if (!empty($map[$id])) {
-        $p = wc_get_product($map[$id]);
+
+    // 1) manual: Produto > Produtos vinculados > Vendas cruzadas
+    $manual = castejon_manual_pair_map();
+    if (!empty($manual[$id])) {
+        $p = wc_get_product($manual[$id]);
         if ($p && $p->is_visible()) return $p;
     }
-    // fallback: pareamento por slug (comportamento antigo)
+
+    // candidato só vale se não tiver par manual apontando para outro produto
+    $accept = function ($cand_id) use ($id, $manual) {
+        $cand_id = (int) $cand_id;
+        if (!$cand_id) return null;
+        if (!empty($manual[$cand_id]) && (int) $manual[$cand_id] !== (int) $id) return null;
+        $p = wc_get_product($cand_id);
+        return ($p && $p->is_visible()) ? $p : null;
+    };
+
+    // 2) automatico: pareamento por nome
+    $map = castejon_pair_map();
+    if (!empty($map[$id])) {
+        $p = $accept($map[$id]);
+        if ($p) return $p;
+    }
+    // 3) fallback: pareamento por slug (comportamento antigo)
     $slug = $product->get_slug();
     $pair_slug = '';
     if (strpos($slug, 'perfume-') === 0) $pair_slug = 'decant-' . substr($slug, strlen('perfume-'));
     elseif (strpos($slug, 'decant-') === 0) $pair_slug = 'perfume-' . substr($slug, strlen('decant-'));
     if ($pair_slug) {
         $post = get_page_by_path($pair_slug, OBJECT, 'product');
-        if ($post) { $p = wc_get_product($post->ID); if ($p && $p->is_visible()) return $p; }
+        if ($post) { $p = $accept($post->ID); if ($p) return $p; }
     }
     return null;
 }
 
-// invalida o mapa quando um produto é salvo/excluído
-add_action('save_post_product', function () { delete_transient('castejon_pair_map'); });
-add_action('deleted_post', function () { delete_transient('castejon_pair_map'); });
+/** Texto de origem do par: 'manual' (Vendas cruzadas) ou 'auto' (nome) */
+function castejon_pair_source($product_id) {
+    if (!$product_id) return '';
+    $manual = castejon_manual_pair_map();
+    return !empty($manual[$product_id]) ? 'manual' : 'auto';
+}
+
+// invalida os mapas quando um produto é salvo/excluído
+add_action('save_post_product', function () { delete_transient('castejon_pair_map'); delete_transient('castejon_manual_pair_map'); });
+add_action('deleted_post', function () { delete_transient('castejon_pair_map'); delete_transient('castejon_manual_pair_map'); });
 add_action('edited_term', function () { delete_transient('castejon_pair_map'); });
+
+/* ── Admin: coluna "Par" na lista de produtos + aviso em Produtos vinculados ── */
+add_filter('manage_edit-product_columns', function ($cols) {
+    $new = array();
+    foreach ($cols as $k => $v) {
+        $new[$k] = $v;
+        if ($k === 'name') $new['cj_pair'] = 'Par';
+    }
+    return $new;
+}, 20);
+
+add_action('manage_product_posts_custom_column', function ($col, $post_id) {
+    if ($col !== 'cj_pair') return;
+    $product = wc_get_product($post_id);
+    if (!$product) { echo '—'; return; }
+    $pair = castejon_get_pair_product($product);
+    if (!$pair) { echo '<span style="color:#999">Sem par</span>'; return; }
+    $url = get_edit_post_link($pair->get_id());
+    echo '<a href="' . esc_url($url) . '">' . esc_html($pair->get_name()) . '</a>';
+    echo '<br><small>' . (castejon_pair_source($post_id) === 'manual' ? 'Manual (Vendas cruzadas)' : 'Automático (nome)') . '</small>';
+}, 10, 2);
+
+add_action('admin_head', function () {
+    $screen = function_exists('get_current_screen') ? get_current_screen() : null;
+    if ($screen && $screen->id === 'edit-product') {
+        echo '<style>.column-cj_pair{width:220px}</style>';
+    }
+});
+
+add_action('woocommerce_product_options_related', function () {
+    global $post;
+    $pid = ($post && isset($post->ID)) ? (int) $post->ID : 0;
+    if (!$pid && function_exists('get_the_ID')) $pid = (int) get_the_ID();
+    if (!$pid) return;
+    $p = wc_get_product($pid);
+    if (!$p) return;
+    $pair = castejon_get_pair_product($p);
+    echo '<p class="form-field"><strong>Par perfume ↔ decant:</strong> ';
+    if ($pair) {
+        echo esc_html($pair->get_name()) . ' <em>(' . (castejon_pair_source($pid) === 'manual' ? 'manual, via Vendas cruzadas' : 'automático pelo nome') . ')</em>';
+    } else {
+        echo 'nenhum — escolha em <em>Vendas cruzadas</em> acima se quiser definir manualmente.';
+    }
+    echo '</p>';
+});
 
 
 

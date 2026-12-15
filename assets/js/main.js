@@ -497,7 +497,7 @@ document.addEventListener('DOMContentLoaded', () => {
           if (max <= 1) { instEl.innerHTML = ''; return; }
           val = price / max;
         }
-        instEl.innerHTML = 'ou ' + max + 'x de ' + cjFmtBRL(val) + ' sem juros';
+        instEl.innerHTML = 'ou ' + max + 'x de ' + cjFmtBRL(val);
       }
     };
 
