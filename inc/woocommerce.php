@@ -659,5 +659,26 @@ add_action('woocommerce_product_options_related', function () {
     echo '</p>';
 });
 
+/* ==========================================================================
+   WooCommerce Store API (/wp-json/wc/store/) NUNCA deve ser cacheado
+   O LiteSpeed estava servindo o GET /cart do cache (mesmo Cart-Token para
+   visitantes diferentes e ignorando o Cart-Token de quem já tem carrinho)
+   → carrinho obsoleto/misturado. Força no-cache no LiteSpeed e no navegador.
+   Também vale desmarcar "Cache REST API" no LiteSpeed (o TTL padrão é 7 dias).
+   ========================================================================== */
+function castejon_is_wc_store_api_request() {
+    $uri = isset($_SERVER['REQUEST_URI']) ? (string) $_SERVER['REQUEST_URI'] : '';
+    if (strpos($uri, '/wp-json/wc/store/') !== false) return true;
+    if (isset($_GET['rest_route']) && strpos((string) $_GET['rest_route'], '/wc/store') !== false) return true;
+    return false;
+}
+add_action('init', function () {
+    if (!castejon_is_wc_store_api_request()) return;
+    do_action('litespeed_control_set_nocache', 'WooCommerce Store API');
+    if (!defined('DONOTCACHEPAGE')) define('DONOTCACHEPAGE', true);
+    if (!headers_sent()) header('X-LiteSpeed-Cache-Control: no-cache');
+    if (function_exists('nocache_headers')) nocache_headers();
+}, 0);
+
 
 
